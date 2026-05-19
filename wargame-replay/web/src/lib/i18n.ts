@@ -170,6 +170,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'free_tiles_short': '(Free)',
     'current_provider': 'Current source',
 
+    // Auto highlight
+    'auto_highlight': 'Auto',
+    'auto_highlight_desc': 'Auto-generate highlight clips for tracked unit',
+    'highlights_found': 'highlights found',
+    'import_all': 'Import All',
+    'auto_highlight_hint': 'Track a unit and press ⚡ Auto to generate highlights',
+    'events': 'events',
+    'clear_clips': 'Clear',
+    'clear_clips_desc': 'Delete all clips',
+    'clear_clips_confirm': 'Delete all {n} clips? This cannot be undone.',
+    'clips_count_summary': '{visible} / {total} clips',
+    'clips_hidden_by_filter': '{n} hidden by hotspot filter',
+    'clips_all_hidden': 'All clips are hidden by hotspot filter.',
+    'clips_all_hidden_hint': 'Re-enable an event type in the hotspot panel to show them.',
+
     // Misc
     'score': 'score',
     'kills': 'kills',
@@ -632,6 +647,21 @@ const translations: Record<Locale, Record<string, string>> = {
     'free_tiles': '免费瓦片',
     'free_tiles_short': '(免费)',
     'current_provider': '当前瓦片源',
+
+    // Auto highlight
+    'auto_highlight': '自动',
+    'auto_highlight_desc': '根据跟踪单位自动生成高光片段',
+    'highlights_found': '条高光',
+    'import_all': '全部导入',
+    'auto_highlight_hint': '跟踪一个单位后按 ⚡ 自动 生成高光片段',
+    'events': '事件',
+    'clear_clips': '清空',
+    'clear_clips_desc': '删除所有片段',
+    'clear_clips_confirm': '删除全部 {n} 个片段？此操作无法撤销。',
+    'clips_count_summary': '{visible} / {total} 个片段',
+    'clips_hidden_by_filter': '{n} 个被热点筛选隐藏',
+    'clips_all_hidden': '所有片段都被热点筛选隐藏了。',
+    'clips_all_hidden_hint': '在热点面板里重新开启对应的事件类型即可恢复显示。',
 
     // Misc
     'score': '分数',

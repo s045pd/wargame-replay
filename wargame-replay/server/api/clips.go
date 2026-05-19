@@ -192,6 +192,20 @@ func (h *Handler) DeleteClip(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"deleted": idx})
 }
 
+// ClearClips handles DELETE /api/games/:id/clips — wipes every clip in one call.
+func (h *Handler) ClearClips(c *gin.Context) {
+	path, err := h.clipFilePath(c.Param("id"))
+	if err != nil || path == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "game not found"})
+		return
+	}
+	if err := saveClips(path, nil); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"cleared": true})
+}
+
 // ExportClip handles GET /api/games/:id/clips/:idx/export
 // Query param: ?full=true includes full unit position data for each frame.
 func (h *Handler) ExportClip(c *gin.Context) {

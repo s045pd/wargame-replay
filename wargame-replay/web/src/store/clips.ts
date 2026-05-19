@@ -20,6 +20,15 @@ export interface ClipExport {
   frames?: unknown[];
 }
 
+export interface Highlight {
+  startTs: string;
+  endTs: string;
+  title: string;
+  score: number;
+  events: string[];
+  tags: string[];
+}
+
 interface ClipsState {
   bookmarks: Bookmark[];
   clips: Clip[];
@@ -37,7 +46,12 @@ interface ClipsState {
   addClip: (gameId: string, clip: Clip) => Promise<void>;
   updateClip: (gameId: string, idx: number, clip: Clip) => Promise<void>;
   deleteClip: (gameId: string, idx: number) => Promise<void>;
+  clearClips: (gameId: string) => Promise<void>;
   exportClip: (gameId: string, idx: number, full?: boolean) => Promise<ClipExport>;
+
+  // Auto-highlight generation
+  loadHighlights: (gameId: string, unitId: number, types?: string[]) => Promise<Highlight[]>;
+  importHighlightsAsClips: (gameId: string, highlights: Highlight[]) => Promise<void>;
 }
 
 async function apiFetch(path: string, options?: RequestInit) {
@@ -118,8 +132,40 @@ export const useClips = create<ClipsState>((set) => ({
     }));
   },
 
+  clearClips: async (gameId) => {
+    await apiFetch(`/api/games/${gameId}/clips`, { method: 'DELETE' });
+    set({ clips: [] });
+  },
+
   exportClip: async (gameId, idx, full = false) => {
     const url = `/api/games/${gameId}/clips/${idx}/export${full ? '?full=true' : ''}`;
     return apiFetch(url) as Promise<ClipExport>;
+  },
+
+  loadHighlights: async (gameId, unitId, types) => {
+    const params = new URLSearchParams({ unit: String(unitId) });
+    if (types && types.length > 0) {
+      params.set('types', types.join(','));
+    }
+    return apiFetch(`/api/games/${gameId}/clips/auto?${params}`) as Promise<Highlight[]>;
+  },
+
+  importHighlightsAsClips: async (gameId, highlights) => {
+    const created: Clip[] = [];
+    for (const h of highlights) {
+      const clip = await apiFetch(`/api/games/${gameId}/clips`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          startTs: h.startTs,
+          endTs: h.endTs,
+          title: h.title,
+          speed: 1,
+          tags: ['auto', ...h.tags],
+        }),
+      }) as Clip;
+      created.push(clip);
+    }
+    set((state) => ({ clips: [...state.clips, ...created] }));
   },
 }));

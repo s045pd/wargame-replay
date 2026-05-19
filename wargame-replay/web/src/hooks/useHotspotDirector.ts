@@ -99,13 +99,16 @@ function jitteredCooldown(): number {
  *
  * Key behaviours:
  *  - Manual follow override: if user manually follows a unit, director is fully paused
+ *  - Manual-follow auto-promote: if the manually-followed unit is the focus of an
+ *    active personal hotspot, apply personal-hotspot treatment (focus mode +
+ *    slowdown + lock) WITHOUT seeking or touching the user's follow/selection
  *  - Personal hotspot lock: once entered, director seeks to event start and locks
  *    switching until the event's end timestamp is reached (game-time lock)
  *  - Personal hotspots ALWAYS use focus mode (dark map, dimmed background units)
  */
 export function useHotspotDirector() {
   // ── Reactive values (gate effect execution) ──
-  const { allHotspots: hotspots, currentTs, playing, coordMode, speed } = usePlayback();
+  const { allHotspots: hotspots, currentTs, playing, coordMode, speed, isRecording } = usePlayback();
   const { autoMode, mode } = useDirector();
   const manualOverride = useDirector(s => s.manualOverride);
   const { masterEnabled, typeFilters } = useHotspotFilter();
@@ -135,6 +138,9 @@ export function useHotspotDirector() {
   const lockUntilGameMsRef = useRef<number>(0);
   /** The hotspot ID we are currently locked to */
   const lockedHotspotIdRef = useRef<number | null>(null);
+  /** True while the current focus/slow/lock state was set up via manual-follow auto-promote.
+   *  Used to clean up when the matched hotspot ends or the user unfollows mid-event. */
+  const manualPromoteRef = useRef<boolean>(false);
   /** Track last observed speed to detect manual user speed changes */
   const prevSpeedRef = useRef<number>(usePlayback.getState().speed);
 
@@ -178,7 +184,9 @@ export function useHotspotDirector() {
     // ── Guard: not active ──
     // Director tracking only runs in 'director' mode.
     // Switching to 'replay' clears all tracking (follow, focus, slowdown).
-    if (!autoMode || !playing || !currentTs || mode !== 'director') {
+    // Also stand down while a clip is being recorded — the recording code
+    // takes over camera state to lock onto the followed unit.
+    if (!autoMode || !playing || !currentTs || mode !== 'director' || isRecording) {
       fullCleanup();
       return;
     }
@@ -201,14 +209,63 @@ export function useHotspotDirector() {
       }
     }
 
-    // ── Manual follow override ──
-    // If the user manually followed a unit, the director does NOT interfere at all.
+    // ── Manual follow override (with auto-promote) ──
+    // If the user manually followed a unit, the director normally stays hands-off.
+    // BUT: if the followed unit is the focus of a currently-active personal hotspot
+    // (killstreak / long_range), auto-promote — apply the personal-hotspot treatment
+    // (focus mode + slowdown + lock) without seeking or touching the user's follow state.
     const pb = usePlayback.getState();
     if (pb.manualFollow) {
-      // Clean up any director-owned state (focus mode, slowdown, lock) without
-      // touching the user's follow/selection. This ensures a clean transition
-      // when the user eventually unfollows.
+      const curMsMf = parseTs(currentTs);
+      const promoted = pb.selectedUnitId != null
+        ? parsedHotspots.find(ph =>
+            ph.isPersonal &&
+            ph.hs.focusUnitId === pb.selectedUnitId &&
+            curMsMf >= ph.startMs && curMsMf <= ph.endMs,
+          )
+        : undefined;
+
       const dir = useDirector.getState();
+
+      if (promoted) {
+        const hs = promoted.hs;
+
+        // Activate focus mode (idempotent — only re-activate when target changes)
+        if (!dir.focusMode.active || dir.focusMode.focusUnitId !== pb.selectedUnitId) {
+          const relatedIds = (hs.units || []).filter((id) => id !== hs.focusUnitId);
+          dir.activateFocusMode(hs.focusUnitId!, relatedIds, pb.mapStyle);
+        }
+
+        // Slowdown (activate once — per killstreak/long_range settings from user config)
+        if (!dir.slowdown.active) {
+          const baseSpeed = pb.speed;
+          let slowSpeed: number;
+          if (hs.type === 'long_range') {
+            slowSpeed = pb.longRangeSlowSpeed > 0 ? pb.longRangeSlowSpeed : baseSpeed;
+          } else {
+            slowSpeed = pb.killstreakSlowDiv > 0
+              ? Math.max(1, Math.round(baseSpeed / pb.killstreakSlowDiv))
+              : baseSpeed;
+          }
+          if (slowSpeed < baseSpeed) dir.activateSlowdown(slowSpeed);
+        }
+
+        // Game-time lock until the event ends (so the camera / focus mode holds
+        // through the whole sequence).  DO NOT seek — the user is already live.
+        if (lockedHotspotIdRef.current !== hs.id) {
+          lockUntilGameMsRef.current = promoted.endMs;
+          lockedHotspotIdRef.current = hs.id;
+          dir.setSwitchLocked(true);
+        }
+
+        dir.setActiveHotspotId(hs.id);
+        dir.setHotspotScore(Math.min(1, hs.score / 200));
+        manualPromoteRef.current = true;
+        return;
+      }
+
+      // No matching personal hotspot — clean up any director-owned state
+      // (including state from a prior auto-promote) without touching follow/selection.
       if (dir.slowdown.active) dir.restoreSpeed();
       if (dir.focusMode.active) dir.exitFocusMode();
       if (dir.switchLocked) dir.setSwitchLocked(false);
@@ -219,7 +276,23 @@ export function useHotspotDirector() {
       preTrackingIdRef.current = null;
       lockUntilGameMsRef.current = 0;
       lockedHotspotIdRef.current = null;
+      manualPromoteRef.current = false;
       return;
+    }
+
+    // User just unfollowed mid-promotion? Clean up the promoted state so the main
+    // director flow below can take over fresh (without seeking, without lingering lock).
+    if (manualPromoteRef.current) {
+      const dirCleanup = useDirector.getState();
+      if (dirCleanup.slowdown.active) dirCleanup.restoreSpeed();
+      if (dirCleanup.focusMode.active) dirCleanup.exitFocusMode();
+      if (dirCleanup.switchLocked) dirCleanup.setSwitchLocked(false);
+      dirCleanup.setActiveHotspotId(null);
+      dirCleanup.setHotspotScore(0);
+      lockUntilGameMsRef.current = 0;
+      lockedHotspotIdRef.current = null;
+      manualPromoteRef.current = false;
+      // fall through to fresh director selection ↓
     }
 
     const curMs = parseTs(currentTs);
@@ -494,5 +567,5 @@ export function useHotspotDirector() {
       dir.setTargetCamera({ x: best.centerLng, y: best.centerLat, zoom: 8 });
     }
     dir.recordSwitch();
-  }, [autoMode, manualOverride, playing, currentTs, parsedHotspots, coordMode, mode, fullCleanup]);
+  }, [autoMode, manualOverride, playing, currentTs, parsedHotspots, coordMode, mode, isRecording, fullCleanup]);
 }

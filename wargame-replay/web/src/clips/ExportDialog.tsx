@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 import { useClips } from '../store/clips';
 import { usePlayback } from '../store/playback';
 import { useI18n } from '../lib/i18n';
+import { drawGraticuleLabelsToCanvas } from '../map/GraticuleLayer';
 
 interface ExportDialogProps {
   gameId: string;
@@ -30,6 +31,27 @@ function pickMimeType(): string {
   return 'video/webm';
 }
 
+/** Get the MapLibre map instance from the global maplibregl internal */
+function getMapInstance(): maplibregl.Map | null {
+  const canvas = document.querySelector('.mapboxgl-canvas') as HTMLCanvasElement | null;
+  if (!canvas) return null;
+  // MapLibre stores the map instance on the container's parent
+  const container = canvas.closest('.maplibregl-map') as HTMLElement | null;
+  if (!container && (canvas as unknown as { _maplibre_map?: maplibregl.Map })._maplibre_map) {
+    return (canvas as unknown as { _maplibre_map: maplibregl.Map })._maplibre_map;
+  }
+  // Fallback: access via MapLibre internal __mapGL on container
+  if (container) {
+    const anyContainer = container as unknown as Record<string, unknown>;
+    for (const key of Object.keys(anyContainer)) {
+      if (key.startsWith('_') && anyContainer[key] && typeof (anyContainer[key] as Record<string, unknown>).getCenter === 'function') {
+        return anyContainer[key] as unknown as maplibregl.Map;
+      }
+    }
+  }
+  return null;
+}
+
 export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDialogProps) {
   const { exportClip, clips } = useClips();
   const { t } = useI18n();
@@ -45,6 +67,10 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const blobUrlRef = useRef<string | null>(null);
+  const compositeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const animFrameRef = useRef<number>(0);
+  /** Snapshot of camera state captured at record start so we can put it back. */
+  const recordingRestoreRef = useRef<(() => void) | null>(null);
 
   const safeName = clipTitle.replace(/[^a-z0-9]/gi, '_').toLowerCase() || `clip_${clipIdx}`;
 
@@ -73,39 +99,91 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
     }
   };
 
-  // --- Video recording ---
+  // --- Video recording with composite canvas (map + grid labels) ---
   const handleStartRecording = useCallback(() => {
     if (!clip) return;
     setError(null);
     setRecordState('preparing');
     setProgress(0);
 
-    // Find the map canvas
-    const canvas = document.querySelector('.mapboxgl-canvas') as HTMLCanvasElement;
-    if (!canvas) {
-      // Fallback: try to find any canvas in the main area
-      const fallback = document.querySelector('canvas') as HTMLCanvasElement;
-      if (!fallback) {
-        setError('Cannot find map canvas for recording');
-        setRecordState('idle');
-        return;
-      }
+    const mapCanvas = (document.querySelector('.mapboxgl-canvas') || document.querySelector('canvas')) as HTMLCanvasElement;
+    if (!mapCanvas) {
+      setError('Cannot find map canvas for recording');
+      setRecordState('idle');
+      return;
     }
 
-    const targetCanvas = (document.querySelector('.mapboxgl-canvas') || document.querySelector('canvas')) as HTMLCanvasElement;
+    // Lock the camera onto the user's selected unit (if any) so the
+    // auto-director doesn't reframe to a wide hotspot circle mid-recording.
+    const pb = usePlayback.getState();
+    const followUnitId = pb.selectedUnitId;
+    const prevManualFollow = pb.manualFollow;
+    const prevFollow = pb.followSelectedUnit;
+
+    pb.setIsRecording(true);
+    if (followUnitId !== null) {
+      pb.setFollowSelectedUnit(true);
+      pb.setManualFollow(true);
+    }
+
+    // Save the restore closure on a ref so onstop / unmount can call it.
+    recordingRestoreRef.current = () => {
+      const cur = usePlayback.getState();
+      cur.setIsRecording(false);
+      cur.setManualFollow(prevManualFollow);
+      cur.setFollowSelectedUnit(prevFollow);
+    };
 
     // Seek to clip start
     const { seek, play } = usePlayback.getState();
     seek(clip.startTs);
 
-    // Wait for seek to settle, then start recording
     setTimeout(() => {
       try {
-        const stream = targetCanvas.captureStream(30);
+        // Create composite canvas that overlays grid labels on top of map
+        const { meta } = usePlayback.getState();
+        const hasGraticule = !!(meta?.graticule && meta?.bounds);
+
+        let recordCanvas: HTMLCanvasElement;
+
+        if (hasGraticule) {
+          const composite = document.createElement('canvas');
+          composite.width = mapCanvas.width;
+          composite.height = mapCanvas.height;
+          compositeCanvasRef.current = composite;
+          recordCanvas = composite;
+
+          // Render loop: composite map + grid labels each frame
+          const renderComposite = () => {
+            const ctx = composite.getContext('2d');
+            if (!ctx) return;
+            // Sync size in case map resizes
+            if (composite.width !== mapCanvas.width || composite.height !== mapCanvas.height) {
+              composite.width = mapCanvas.width;
+              composite.height = mapCanvas.height;
+            }
+            ctx.clearRect(0, 0, composite.width, composite.height);
+            ctx.drawImage(mapCanvas, 0, 0);
+
+            // Draw grid labels
+            const currentMeta = usePlayback.getState().meta;
+            const mapInstance = getMapInstance();
+            if (currentMeta?.graticule && mapInstance) {
+              drawGraticuleLabelsToCanvas(composite, mapInstance, currentMeta.graticule, currentMeta.bounds);
+            }
+
+            animFrameRef.current = requestAnimationFrame(renderComposite);
+          };
+          renderComposite();
+        } else {
+          recordCanvas = mapCanvas;
+        }
+
+        const stream = recordCanvas.captureStream(30);
         const mimeType = pickMimeType();
         const recorder = new MediaRecorder(stream, {
           mimeType,
-          videoBitsPerSecond: 8_000_000, // 8 Mbps for good quality
+          videoBitsPerSecond: 8_000_000,
         });
 
         chunksRef.current = [];
@@ -113,6 +191,10 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
           if (e.data.size > 0) chunksRef.current.push(e.data);
         };
         recorder.onstop = () => {
+          cancelAnimationFrame(animFrameRef.current);
+          compositeCanvasRef.current = null;
+          recordingRestoreRef.current?.();
+          recordingRestoreRef.current = null;
           setRecordState('processing');
           const blob = new Blob(chunksRef.current, { type: 'video/webm' });
           const url = URL.createObjectURL(blob);
@@ -121,14 +203,16 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
         };
 
         recorderRef.current = recorder;
-        recorder.start(200); // 200ms timeslice
+        recorder.start(200);
         play(clip.speed || 64);
         setRecordState('recording');
       } catch (e: unknown) {
+        recordingRestoreRef.current?.();
+        recordingRestoreRef.current = null;
         setError(String(e));
         setRecordState('idle');
       }
-    }, 1500); // 1.5s delay for seek to render
+    }, 1500);
   }, [clip]);
 
   // Monitor playback progress to auto-stop at clip end
@@ -143,13 +227,11 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
       if (!state.currentTs) return;
       const curMs = parseTs(state.currentTs);
 
-      // Update progress
       if (clipDuration > 0) {
         const p = Math.max(0, Math.min(1, (curMs - clipStartMs) / clipDuration));
         setProgress(p);
       }
 
-      // Stop when we pass the clip end
       if (curMs >= clipEndMs) {
         const recorder = recorderRef.current;
         if (recorder && recorder.state === 'recording') {
@@ -165,7 +247,7 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
   const handleStopRecording = () => {
     const recorder = recorderRef.current;
     if (recorder && recorder.state === 'recording') {
-      recorder.stop();
+      recorder.stop(); // onstop will run recordingRestoreRef
       usePlayback.getState().pause();
     }
   };
@@ -186,9 +268,13 @@ export function ExportDialog({ gameId, clipIdx, clipTitle, onClose }: ExportDial
   // Cleanup on unmount
   useEffect(() => {
     return () => {
+      cancelAnimationFrame(animFrameRef.current);
       if (recorderRef.current && recorderRef.current.state === 'recording') {
         recorderRef.current.stop();
       }
+      // Belt-and-braces: if recorder.onstop didn't fire we still restore state.
+      recordingRestoreRef.current?.();
+      recordingRestoreRef.current = null;
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
       }

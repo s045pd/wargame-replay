@@ -2,3 +2,15 @@ node_modules/
 dist/
 *.tsbuildinfo
 .vite/
+.claude/settings.local.json
+*.db
+*.db.hotspots.cache
+*.cache
+wargame-replay/
+.superpowers/
+.claude/
+.wargame-video-index.json
+*.db*
+*_classes.json
+*_2026-*.txt
+*_2025-*.txt

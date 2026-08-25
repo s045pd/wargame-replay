@@ -37,3 +37,28 @@ func TestLoadGame(t *testing.T) {
 	}
 	t.Logf("Frame at 12:00: %d units", len(frame.Units))
 }
+
+func TestEventIsRecent(t *testing.T) {
+	cases := []struct {
+		name    string
+		eventTs string
+		frameTs string
+		want    bool
+	}{
+		{"same time", "2026-03-28 12:00:00", "2026-03-28 12:00:00", true},
+		{"5s before", "2026-03-28 12:00:00", "2026-03-28 12:00:05", true},
+		{"10s before (boundary)", "2026-03-28 12:00:00", "2026-03-28 12:00:10", true},
+		{"11s before (stale)", "2026-03-28 12:00:00", "2026-03-28 12:00:11", false},
+		{"5 min before (stale)", "2026-03-28 12:00:00", "2026-03-28 12:05:00", false},
+		{"event in future (defensive)", "2026-03-28 12:00:10", "2026-03-28 12:00:00", true},
+		{"bad event ts", "garbage", "2026-03-28 12:00:00", false},
+		{"bad frame ts", "2026-03-28 12:00:00", "garbage", false},
+	}
+	for _, c := range cases {
+		got := eventIsRecent(c.eventTs, c.frameTs)
+		if got != c.want {
+			t.Errorf("%s: eventIsRecent(%q, %q) = %v, want %v",
+				c.name, c.eventTs, c.frameTs, got, c.want)
+		}
+	}
+}

@@ -6,12 +6,28 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"time"
 	"wargame-replay/server/decoder"
 	"wargame-replay/server/hotspot"
 	"wargame-replay/server/index"
 
 	_ "github.com/mattn/go-sqlite3"
 )
+
+// hpEventMaxAgeSec is the maximum age (in seconds) a hit/heal event can have
+// before it is no longer trusted to override the position-record HP.
+//
+// Why: position records cycle through all units over a few seconds, so HP from
+// flags[0] may lag slightly. We use the event timeline to "fill in" that gap.
+// But if the most recent event is much older than the current frame's
+// timestamp, it usually means either (a) the unit has since been revived /
+// respawned without a corresponding revive event in the DB, or (b) HP was
+// restored via a game mechanism that isn't recorded as a hit event. In either
+// case the position HP is authoritative — trust it.
+//
+// 10s comfortably covers position lag (typically 2-5s) without picking up
+// stale events from previous lives.
+const hpEventMaxAgeSec = 10
 
 type PlayerInfo struct {
 	ID   int    `json:"id"`
@@ -46,6 +62,8 @@ type GameMeta struct {
 	Graticule     *Graticule             `json:"graticule,omitempty"`
 	BombingEvents []decoder.BombingEvent `json:"bombingEvents,omitempty"`
 	Minefields    []decoder.Minefield    `json:"minefields,omitempty"`
+	// Per-match dynamic configuration inferred from the .db itself.
+	GameConfig *decoder.GameConfig `json:"gameConfig,omitempty"`
 }
 
 type Frame struct {
@@ -154,6 +172,10 @@ func LoadGame(dbPath string) (*Service, error) {
 	if minefields := decoder.LoadMinefields(db, resolver); len(minefields) > 0 {
 		gameMeta.Minefields = minefields
 	}
+
+	// Infer per-match dynamic config (ammo / bandage / revive) from the .db.
+	cfg := decoder.InferGameConfig(db)
+	gameMeta.GameConfig = &cfg
 
 	ucfg := LoadUnitClassConfig(dbPath)
 
@@ -293,6 +315,38 @@ func (s *Service) KillEvents() []decoder.GameEvent {
 		}
 	}
 	return kills
+}
+
+// UnitEvents returns all combat events involving a specific unit, sorted by timestamp.
+// Each event is tagged with a role: "kill" (unit killed someone), "hit" (unit hit someone),
+// "killed" (unit was killed), "hit_recv" (unit was hit).
+func (s *Service) UnitEvents(unitID int) []UnitEvent {
+	var result []UnitEvent
+	for _, ts := range s.hitTimestamps {
+		for _, ev := range s.hitEventsByTs[ts] {
+			if ev.SrcID == unitID {
+				role := "hit"
+				if ev.Type == "kill" {
+					role = "kill"
+				}
+				result = append(result, UnitEvent{GameEvent: ev, Role: role})
+			}
+			if ev.DstID == unitID {
+				role := "hit_recv"
+				if ev.Type == "kill" {
+					role = "killed"
+				}
+				result = append(result, UnitEvent{GameEvent: ev, Role: role})
+			}
+		}
+	}
+	return result
+}
+
+// UnitEvent is a combat event annotated with the role the queried unit played.
+type UnitEvent struct {
+	decoder.GameEvent
+	Role string `json:"role"` // kill, hit, killed, hit_recv
 }
 
 // ActiveHotspots returns all hotspot events whose time range includes ts.
@@ -469,8 +523,12 @@ func (s *Service) GetFrame(ts string) (*Frame, error) {
 		}
 
 		// HP reconciliation: position flags[0] is the primary HP source.
-		// Event timeline only overrides when position data is stale and
-		// the event is more recent (e.g. unit was killed between position updates).
+		// Event timeline only overrides when (a) the event is RECENT (within
+		// hpEventMaxAgeSec of the current frame) and (b) shows lower HP than
+		// the position — i.e. the position is genuinely stale and the event
+		// has fresher damage info. Older events are ignored: they likely come
+		// from a previous life (revive/respawn between event and now) or
+		// reflect HP that has since been restored by an untracked mechanism.
 		if !u.Alive {
 			// Position says dead → trust it. HP=0 already set by decoder.
 			u.HP = 0
@@ -486,17 +544,18 @@ func (s *Service) GetFrame(ts string) (*Frame, error) {
 					hi = mid - 1
 				}
 			}
-			if bestIdx >= 0 {
+			if bestIdx >= 0 && eventIsRecent(timeline[bestIdx].Ts, actualTs) {
 				eventHP := timeline[bestIdx].HP
 				if eventHP == 0 {
 					// Event says killed but position still says alive →
 					// unit was revived silently. Trust position HP.
 				} else if eventHP < u.HP {
-					// Event shows lower HP than position → position data may be stale,
-					// event is more recent. Use the lower (more recent) value.
+					// Event shows lower HP than position → position is stale,
+					// event is more recent. Use the lower (fresher) value.
 					u.HP = eventHP
 				}
 			}
+			// else: event too old to be authoritative → trust position HP.
 		}
 
 		units = append(units, u)
@@ -519,6 +578,22 @@ func (s *Service) GetFrame(ts string) (*Frame, error) {
 	}
 
 	return frame, nil
+}
+
+// eventIsRecent reports whether an event at eventTs is within hpEventMaxAgeSec
+// seconds before frameTs. Both timestamps use the "2006-01-02 15:04:05" format.
+// Returns false (i.e. treat as stale) on any parse error to fail safe.
+func eventIsRecent(eventTs, frameTs string) bool {
+	const layout = "2006-01-02 15:04:05"
+	et, err := time.Parse(layout, eventTs)
+	if err != nil {
+		return false
+	}
+	ft, err := time.Parse(layout, frameTs)
+	if err != nil {
+		return false
+	}
+	return ft.Sub(et) <= hpEventMaxAgeSec*time.Second
 }
 
 // collectEvents gathers all hit/kill events with fromTs <= ev.Ts <= toTs.

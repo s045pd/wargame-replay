@@ -3,6 +3,7 @@ import { GameMeta, GameEvent, UnitPosition, POIObject, HotspotEvent } from '../l
 import { GameWebSocket } from '../lib/ws';
 import { MapStyleKey } from '../map/styles';
 import { useVisualConfig } from './visualConfig';
+import { getMagStateService, resetMagStateService } from '../lib/magState';
 
 // ── LocalStorage persistence for user preferences ──
 const LS_KEY = 'wargame-prefs';
@@ -175,6 +176,7 @@ export const usePlayback = create<PlaybackState>((set, get) => ({
 
   resetGame: () => {
     get().ws?.disconnect();
+    resetMagStateService();
     set({
       gameId: null,
       meta: null,
@@ -211,6 +213,14 @@ export const usePlayback = create<PlaybackState>((set, get) => ({
         ws.send({ cmd: 'seek', to: ts });
       } else if (msg['type'] === 'frame') {
         const units = msg['units'] as UnitPosition[];
+        // Drive the per-unit magazine state machine forward.
+        const cfg = get().meta?.gameConfig;
+        if (cfg) {
+          const svc = getMagStateService();
+          for (const u of units) {
+            if (u.alive) svc.update(u.id, u.ammo, u.class, cfg);
+          }
+        }
         set({
           currentTs: msg['ts'] as string,
           units,
@@ -241,6 +251,9 @@ export const usePlayback = create<PlaybackState>((set, get) => ({
   },
 
   seek: (ts) => {
+    // Mag-state tracker is forward-only — clear it on seek; accuracy converges
+    // again within a few subsequent frames.
+    resetMagStateService();
     get().ws?.send({ cmd: 'seek', to: ts });
     set({ currentTs: ts });
   },
